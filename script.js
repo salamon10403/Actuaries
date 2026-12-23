@@ -21,107 +21,72 @@ async function loadStaticPapersIndex() {
 function normalizeStaticPath(p) {
   if (!p) return null;
   let clean = String(p).replace(/\\/g, "/").trim();
+  if (!clean) return null;
   if (/^https?:\/\//i.test(clean)) return clean;
-  clean = clean.replace(/^\/+/, "");
+  clean = clean.replace(/^\.?\//, "");
+  if (/^(IAI|IFOA|SOA)\//i.test(clean)) {
+    clean = `pdfs/${clean}`;
+  }
   return `./${clean}`;
 }
 
 function extractStaticEntries(indexData) {
+  if (!Array.isArray(indexData)) return [];
   const entries = [];
-  const walk = (node, context = {}) => {
-    if (!node) return;
-    if (typeof node === "string") {
-      entries.push({ ...context, path: node, name: node.toLowerCase() });
-      return;
+
+  for (const item of indexData) {
+    if (!item || typeof item !== "object") continue;
+    const base = {
+      institute: (item.board || "IAI").toUpperCase(),
+      subject: (item.subjectCode || "").toUpperCase(),
+      year: item.year ? Number(item.year) : null,
+      month: (item.month || "").toLowerCase()
+    };
+
+    if (item.questionUrl) {
+      entries.push({
+        ...base,
+        type: "question",
+        path: item.questionUrl,
+        name: String(item.questionUrl).toLowerCase()
+      });
     }
-    if (Array.isArray(node)) {
-      node.forEach(item => walk(item, context));
-      return;
+    if (item.solutionUrl) {
+      entries.push({
+        ...base,
+        type: "answer",
+        path: item.solutionUrl,
+        name: String(item.solutionUrl).toLowerCase()
+      });
     }
-    if (typeof node === "object") {
-      const possiblePath = node.path || node.file || node.url || node.pdf || node.href || node.question || node.answer || node.solution;
-      if (node.question || node.answer || node.solution) {
-        if (node.question) {
-          entries.push({
-            ...context,
-            subject: node.subject || context.subject,
-            year: node.year || context.year,
-            month: node.month || node.diet || node.session || context.month,
-            type: "question",
-            path: node.question,
-            name: String(node.question).toLowerCase()
-          });
-        }
-        const solPath = node.answer || node.solution;
-        if (solPath) {
-          entries.push({
-            ...context,
-            subject: node.subject || context.subject,
-            year: node.year || context.year,
-            month: node.month || node.diet || node.session || context.month,
-            type: "answer",
-            path: solPath,
-            name: String(solPath).toLowerCase()
-          });
-        }
-        return;
-      }
-      if (typeof possiblePath === "string") {
-        entries.push({
-          ...context,
-          subject: node.subject || context.subject,
-          year: node.year || context.year,
-          month: node.month || node.diet || node.session || context.month,
-          type: node.type || context.type,
-          path: possiblePath,
-          name: `${node.title || ""} ${possiblePath}`.toLowerCase()
-        });
-        return;
-      }
-      for (const [k, v] of Object.entries(node)) {
-        const nextCtx = { ...context };
-        if (/^(19|20)\d{2}$/.test(k)) nextCtx.year = Number(k);
-        else if (/^(iai|ifoa|soa)$/i.test(k)) nextCtx.institute = k.toUpperCase();
-        else if (/^(ca|cs|cm|cb|cp|sp|sa)\d+|p|fm|fam|altam|astam|srm|pa|atpa$/i.test(k)) nextCtx.subject = k.toUpperCase();
-        else if (/apr|may|jun|sep|oct|nov|dec/i.test(k)) nextCtx.month = k.toLowerCase();
-        walk(v, nextCtx);
-      }
-    }
-  };
-  walk(indexData);
+  }
   return entries;
 }
 
 function findStaticPdfUrl(entries, institute, subject, year, month, type) {
-  const sub = subject.toLowerCase();
-  const yr = String(year);
-  const yrShort = yr.slice(-2);
+  const sub = subject.toUpperCase();
+  const yr = Number(year);
   const monPrefix = month.toLowerCase().slice(0, 3);
-  const isAnswer = type === "answer";
 
-  const subAndYear = entries.filter(e => {
-    const subMatch = (e.subject && e.subject.toLowerCase() === sub) || e.name.includes(sub);
-    const yrMatch = (e.year && String(e.year) === yr) || e.name.includes(yr) || e.name.includes(yrShort);
-    const instMatch = !e.institute || e.institute.toUpperCase() === institute.toUpperCase();
-    return subMatch && yrMatch && instMatch;
+  const matches = entries.filter(e => {
+    const instMatch = e.institute === institute.toUpperCase();
+    const subMatch = e.subject === sub || e.subject === `${sub}A` || e.subject === `${sub}B`;
+    const yrMatch = e.year === yr;
+    const typeMatch = e.type === type;
+    return instMatch && subMatch && yrMatch && typeMatch;
   });
-  if (subAndYear.length === 0) return null;
 
-  const isSolName = (n) => /sol|ans|examiner|report|marking|key|er\b|_s\.|_s_|_a\.|_a_|-s\.|-a\.|templ|_s$|_ans/i.test(n);
-  const byType = subAndYear.filter(e => {
-    if (e.type) return isAnswer ? /ans|sol/i.test(e.type) : /ques|qp|paper/i.test(e.type);
-    return isAnswer ? isSolName(e.name) : !isSolName(e.name);
-  });
-  const typePool = byType.length > 0 ? byType : subAndYear;
+  if (matches.length === 0) return null;
 
-  const byMonth = typePool.filter(e => {
-    const target = `${e.month || ""} ${e.name}`;
-    const isFirstDiet = /apr|may|jun|spring|[_-]?0[3456][_-]?|s1/i.test(target);
-    const isSecondDiet = /sep|oct|nov|dec|autumn|fall|[_-]?(09|10|11|12)[_-]?|s2/i.test(target);
+  matches.sort((a, b) => (a.subject.endsWith("A") ? -1 : 1) - (b.subject.endsWith("A") ? -1 : 1));
+
+  const byMonth = matches.filter(e => {
+    const isFirstDiet = /^(feb|mar|apr|may|jun|jul)/i.test(e.month);
+    const isSecondDiet = /^(sep|oct|nov|dec)/i.test(e.month);
     return monPrefix === "apr" ? isFirstDiet : isSecondDiet;
   });
 
-  const chosen = byMonth.length > 0 ? byMonth[0] : typePool[0];
+  const chosen = byMonth.length > 0 ? byMonth[0] : matches[0];
   return chosen ? normalizeStaticPath(chosen.path) : null;
 }
 
@@ -573,24 +538,23 @@ async function renderAvailableYears(institute, subject) {
       } catch (_) {}
     }
 
-    // 2. Fallback / Static GitHub Pages mode via iai_papers.json
-    const subLower = subject.toLowerCase();
+    // 2. Static GitHub Pages mode via iai_papers.json
+    const subUpper = subject.toUpperCase();
     const indexData = await loadStaticPapersIndex();
     const staticEntries = extractStaticEntries(indexData);
     for (const entry of staticEntries) {
-      const subMatch = (entry.subject && entry.subject.toLowerCase() === subLower) || entry.name.includes(subLower);
       const instMatch = !entry.institute || entry.institute.toUpperCase() === institute.toUpperCase();
-      if (subMatch && instMatch) {
-        if (entry.year) {
-          yearSet.add(Number(entry.year));
-        } else {
-          const match = entry.name.match(/(20\d{2}|19\d{2})/);
-          if (match) yearSet.add(Number(match[1]));
-        }
+      const subMatch =
+        entry.subject === subUpper ||
+        entry.subject === `${subUpper}A` ||
+        entry.subject === `${subUpper}B`;
+      if (instMatch && subMatch && entry.year) {
+        yearSet.add(Number(entry.year));
       }
     }
 
     // 3. Include manually attached local files
+    const subLower = subject.toLowerCase();
     for (const fileName of attachedFilesMap.keys()) {
       if (fileName.includes(subLower)) {
         const match = fileName.match(/(20\d{2}|19\d{2})/);
@@ -691,9 +655,9 @@ async function loadPdfPane(type, institute, subject, year, month) {
     // 1. Check manually attached files first
     const attachedUrl = findAttachedPdf(subUpper, year, monLower, type);
     if (attachedUrl) {
-      const isSpreadsheet = /\.(xlsx|xls|csv)$/i.test(attachedUrl);
-      if (isSpreadsheet) {
-        bodyEl.innerHTML = `<div class="pane-status"><strong>Spreadsheet Attached</strong><br><br>Excel and CSV files can be downloaded directly for modeling.<br><br><a href="${attachedUrl}" download class="attach-btn" style="margin-top:12px; display:inline-block;">Download File</a></div>`;
+      const isDownloadOnly = /\.(xlsx|xls|csv|zip)$/i.test(attachedUrl);
+      if (isDownloadOnly) {
+        bodyEl.innerHTML = `<div class="pane-status"><strong>Downloadable File Attached</strong><br><br>Spreadsheets and ZIP archives can be downloaded directly.<br><br><a href="${attachedUrl}" download class="attach-btn" style="margin-top:12px; display:inline-block;">Download File</a></div>`;
       } else {
         bodyEl.innerHTML = `<iframe src="${attachedUrl}#toolbar=1&view=FitH" title="${type} file"></iframe>`;
       }
@@ -721,8 +685,8 @@ async function loadPdfPane(type, institute, subject, year, month) {
           const blob = await resp.blob();
           const blobUrl = setPaneBlob(type, blob);
 
-          if (contentType.includes("spreadsheet") || contentType.includes("excel") || contentType.includes("csv")) {
-            bodyEl.innerHTML = `<div class="pane-status"><strong>Spreadsheet Loaded</strong><br><br>Click below to download and open in Excel / LibreOffice.<br><br><a href="${blobUrl}" download="${subUpper}_${year}_${monLower}" class="attach-btn" style="margin-top:12px; display:inline-block;">Download File</a></div>`;
+          if (contentType.includes("spreadsheet") || contentType.includes("excel") || contentType.includes("csv") || contentType.includes("zip")) {
+            bodyEl.innerHTML = `<div class="pane-status"><strong>Downloadable File Loaded</strong><br><br>Click below to download and open locally.<br><br><a href="${blobUrl}" download="${subUpper}_${year}_${monLower}" class="attach-btn" style="margin-top:12px; display:inline-block;">Download File</a></div>`;
           } else {
             bodyEl.innerHTML = `<iframe src="${blobUrl}#toolbar=1&view=FitH" title="${type} PDF"></iframe>`;
           }
@@ -742,9 +706,9 @@ async function loadPdfPane(type, institute, subject, year, month) {
       const staticUrl = findStaticPdfUrl(staticEntries, instUpper, subUpper, year, monLower, type);
       if (!staticUrl) throw new Error("File not found in static index.");
 
-      const isSpreadsheet = /\.(xlsx|xls|csv)$/i.test(staticUrl);
-      if (isSpreadsheet) {
-        bodyEl.innerHTML = `<div class="pane-status"><strong>Spreadsheet Loaded</strong><br><br>Click below to download and open in Excel / LibreOffice.<br><br><a href="${staticUrl}" download="${subUpper}_${year}_${monLower}" class="attach-btn" style="margin-top:12px; display:inline-block;">Download File</a></div>`;
+      const isDownloadOnly = /\.(xlsx|xls|csv|zip)$/i.test(staticUrl);
+      if (isDownloadOnly) {
+        bodyEl.innerHTML = `<div class="pane-status"><strong>Downloadable Archive</strong><br><br>Click below to download and open locally.<br><br><a href="${staticUrl}" download class="attach-btn" style="margin-top:12px; display:inline-block;">Download File</a></div>`;
       } else {
         bodyEl.innerHTML = `<iframe src="${staticUrl}#toolbar=1&view=FitH" title="${type} PDF"></iframe>`;
       }
