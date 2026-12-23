@@ -5,8 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js",
-    "postinstall": "npx playwright install chromium"
+    "dev": "node --watch server.js"
   },
   "engines": {
     "node": ">=18.0.0"
