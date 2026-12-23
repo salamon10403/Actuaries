@@ -1,4 +1,129 @@
-const API_BASE = "http://localhost:3000";
+const IS_LOCALHOST =
+  window.location.hostname === "localhost" ||
+  window.location.hostname === "127.0.0.1";
+const API_BASE = IS_LOCALHOST ? "http://localhost:3000" : "";
+
+let staticPapersCache = null;
+
+async function loadStaticPapersIndex() {
+  if (staticPapersCache !== null) return staticPapersCache;
+  try {
+    const resp = await fetch("./iai_papers.json");
+    if (!resp.ok) throw new Error("Could not load iai_papers.json");
+    staticPapersCache = await resp.json();
+  } catch (err) {
+    console.warn("Static index load failed:", err);
+    staticPapersCache = [];
+  }
+  return staticPapersCache;
+}
+
+function normalizeStaticPath(p) {
+  if (!p) return null;
+  let clean = String(p).replace(/\\/g, "/").trim();
+  if (/^https?:\/\//i.test(clean)) return clean;
+  clean = clean.replace(/^\/+/, "");
+  return `./${clean}`;
+}
+
+function extractStaticEntries(indexData) {
+  const entries = [];
+  const walk = (node, context = {}) => {
+    if (!node) return;
+    if (typeof node === "string") {
+      entries.push({ ...context, path: node, name: node.toLowerCase() });
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach(item => walk(item, context));
+      return;
+    }
+    if (typeof node === "object") {
+      const possiblePath = node.path || node.file || node.url || node.pdf || node.href || node.question || node.answer || node.solution;
+      if (node.question || node.answer || node.solution) {
+        if (node.question) {
+          entries.push({
+            ...context,
+            subject: node.subject || context.subject,
+            year: node.year || context.year,
+            month: node.month || node.diet || node.session || context.month,
+            type: "question",
+            path: node.question,
+            name: String(node.question).toLowerCase()
+          });
+        }
+        const solPath = node.answer || node.solution;
+        if (solPath) {
+          entries.push({
+            ...context,
+            subject: node.subject || context.subject,
+            year: node.year || context.year,
+            month: node.month || node.diet || node.session || context.month,
+            type: "answer",
+            path: solPath,
+            name: String(solPath).toLowerCase()
+          });
+        }
+        return;
+      }
+      if (typeof possiblePath === "string") {
+        entries.push({
+          ...context,
+          subject: node.subject || context.subject,
+          year: node.year || context.year,
+          month: node.month || node.diet || node.session || context.month,
+          type: node.type || context.type,
+          path: possiblePath,
+          name: `${node.title || ""} ${possiblePath}`.toLowerCase()
+        });
+        return;
+      }
+      for (const [k, v] of Object.entries(node)) {
+        const nextCtx = { ...context };
+        if (/^(19|20)\d{2}$/.test(k)) nextCtx.year = Number(k);
+        else if (/^(iai|ifoa|soa)$/i.test(k)) nextCtx.institute = k.toUpperCase();
+        else if (/^(ca|cs|cm|cb|cp|sp|sa)\d+|p|fm|fam|altam|astam|srm|pa|atpa$/i.test(k)) nextCtx.subject = k.toUpperCase();
+        else if (/apr|may|jun|sep|oct|nov|dec/i.test(k)) nextCtx.month = k.toLowerCase();
+        walk(v, nextCtx);
+      }
+    }
+  };
+  walk(indexData);
+  return entries;
+}
+
+function findStaticPdfUrl(entries, institute, subject, year, month, type) {
+  const sub = subject.toLowerCase();
+  const yr = String(year);
+  const yrShort = yr.slice(-2);
+  const monPrefix = month.toLowerCase().slice(0, 3);
+  const isAnswer = type === "answer";
+
+  const subAndYear = entries.filter(e => {
+    const subMatch = (e.subject && e.subject.toLowerCase() === sub) || e.name.includes(sub);
+    const yrMatch = (e.year && String(e.year) === yr) || e.name.includes(yr) || e.name.includes(yrShort);
+    const instMatch = !e.institute || e.institute.toUpperCase() === institute.toUpperCase();
+    return subMatch && yrMatch && instMatch;
+  });
+  if (subAndYear.length === 0) return null;
+
+  const isSolName = (n) => /sol|ans|examiner|report|marking|key|er\b|_s\.|_s_|_a\.|_a_|-s\.|-a\.|templ|_s$|_ans/i.test(n);
+  const byType = subAndYear.filter(e => {
+    if (e.type) return isAnswer ? /ans|sol/i.test(e.type) : /ques|qp|paper/i.test(e.type);
+    return isAnswer ? isSolName(e.name) : !isSolName(e.name);
+  });
+  const typePool = byType.length > 0 ? byType : subAndYear;
+
+  const byMonth = typePool.filter(e => {
+    const target = `${e.month || ""} ${e.name}`;
+    const isFirstDiet = /apr|may|jun|spring|[_-]?0[3456][_-]?|s1/i.test(target);
+    const isSecondDiet = /sep|oct|nov|dec|autumn|fall|[_-]?(09|10|11|12)[_-]?|s2/i.test(target);
+    return monPrefix === "apr" ? isFirstDiet : isSecondDiet;
+  });
+
+  const chosen = byMonth.length > 0 ? byMonth[0] : typePool[0];
+  return chosen ? normalizeStaticPath(chosen.path) : null;
+}
 
 const subjectsByInstitute = {
   iai: [
@@ -195,7 +320,7 @@ instituteSelect.addEventListener("change", async () => {
   forgotLink.href = forgotLinks[inst] || "#";
 
   document.getElementById("verified-title").textContent = "Local Folder Mode";
-  document.getElementById("verified-sub").textContent = `Loading & saving files directly in pdfs/${inst.toUpperCase()}/`;
+  document.getElementById("verified-sub").textContent = `Loading files directly from pdfs/${inst.toUpperCase()}/`;
 
   populateSubjects(inst);
   subjectSelect.focus();
@@ -233,7 +358,7 @@ async function handleLocalFilesSelected(fileList) {
   if (files.length === 0) return;
 
   const instUpper = (authState.institute || instituteSelect.value || "IAI").toUpperCase();
-  attachedCount.textContent = `Saving ${files.length} file(s) to pdfs/${instUpper}/...`;
+  attachedCount.textContent = `Loading ${files.length} file(s)...`;
 
   let savedToDisk = 0;
 
@@ -244,18 +369,20 @@ async function handleLocalFilesSelected(fileList) {
     }
     attachedFilesMap.set(key, URL.createObjectURL(file));
 
-    try {
-      const params = new URLSearchParams({
-        institute: instUpper,
-        filename: file.name
-      });
-      const resp = await fetch(`${API_BASE}/api/upload-local-pdfs?${params.toString()}`, {
-        method: "POST",
-        headers: { "Content-Type": file.type || "application/octet-stream" },
-        body: file
-      });
-      if (resp.ok) savedToDisk++;
-    } catch (_) {}
+    if (API_BASE) {
+      try {
+        const params = new URLSearchParams({
+          institute: instUpper,
+          filename: file.name
+        });
+        const resp = await fetch(`${API_BASE}/api/upload-local-pdfs?${params.toString()}`, {
+          method: "POST",
+          headers: { "Content-Type": file.type || "application/octet-stream" },
+          body: file
+        });
+        if (resp.ok) savedToDisk++;
+      } catch (_) {}
+    }
   }
 
   if (savedToDisk > 0) {
@@ -295,8 +422,15 @@ async function initPortalSession(inst) {
   captchaAnswer.value = "";
   captchaImg.style.display = "none";
   captchaStatus.style.display = "inline";
-  captchaStatus.textContent = "Connecting...";
   signInBtn.disabled = true;
+
+  if (!API_BASE) {
+    captchaStatus.textContent = "Static Mode";
+    loginMsg.textContent = "Portal login requires running server.js locally. Static archive mode is active.";
+    return;
+  }
+
+  captchaStatus.textContent = "Connecting...";
 
   try {
     const resp = await fetch(`${API_BASE}/api/auth/init`, {
@@ -335,7 +469,7 @@ refreshCaptcha.addEventListener("click", () => {
 
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!authState.sessionToken) return;
+  if (!authState.sessionToken || !API_BASE) return;
 
   const memberId = document.getElementById("member-id").value.trim();
   const password = document.getElementById("member-pass").value;
@@ -427,13 +561,36 @@ async function renderAvailableYears(institute, subject) {
 
   if (authState.skipped) {
     const yearSet = new Set();
-    try {
-      const resp = await fetch(`${API_BASE}/api/local-paper-list?institute=${institute}&subject=${subject}`);
-      const data = await resp.json();
-      (data.years || []).forEach(y => yearSet.add(Number(y)));
-    } catch (_) {}
 
+    // 1. Try local Express backend if running on localhost
+    if (API_BASE) {
+      try {
+        const resp = await fetch(`${API_BASE}/api/local-paper-list?institute=${institute}&subject=${subject}`);
+        if (resp.ok) {
+          const data = await resp.json();
+          (data.years || []).forEach(y => yearSet.add(Number(y)));
+        }
+      } catch (_) {}
+    }
+
+    // 2. Fallback / Static GitHub Pages mode via iai_papers.json
     const subLower = subject.toLowerCase();
+    const indexData = await loadStaticPapersIndex();
+    const staticEntries = extractStaticEntries(indexData);
+    for (const entry of staticEntries) {
+      const subMatch = (entry.subject && entry.subject.toLowerCase() === subLower) || entry.name.includes(subLower);
+      const instMatch = !entry.institute || entry.institute.toUpperCase() === institute.toUpperCase();
+      if (subMatch && instMatch) {
+        if (entry.year) {
+          yearSet.add(Number(entry.year));
+        } else {
+          const match = entry.name.match(/(20\d{2}|19\d{2})/);
+          if (match) yearSet.add(Number(match[1]));
+        }
+      }
+    }
+
+    // 3. Include manually attached local files
     for (const fileName of attachedFilesMap.keys()) {
       if (fileName.includes(subLower)) {
         const match = fileName.match(/(20\d{2}|19\d{2})/);
@@ -531,6 +688,7 @@ async function loadPdfPane(type, institute, subject, year, month) {
   const monLower  = month.toLowerCase();
 
   if (authState.skipped) {
+    // 1. Check manually attached files first
     const attachedUrl = findAttachedPdf(subUpper, year, monLower, type);
     if (attachedUrl) {
       const isSpreadsheet = /\.(xlsx|xls|csv)$/i.test(attachedUrl);
@@ -545,32 +703,54 @@ async function loadPdfPane(type, institute, subject, year, month) {
       return;
     }
 
-    const params = new URLSearchParams({
-      institute: instUpper,
-      subject: subUpper,
-      year,
-      month: monLower,
-      type
-    });
-    const localApiUrl = `${API_BASE}/api/local-paper?${params.toString()}`;
     bodyEl.innerHTML = `<div class="pane-status">Searching <code>pdfs/${instUpper}/</code> for ${subUpper} ${month} ${year}...</div>`;
 
+    // 2. Try local Express backend if running on localhost
+    if (API_BASE) {
+      try {
+        const params = new URLSearchParams({
+          institute: instUpper,
+          subject: subUpper,
+          year,
+          month: monLower,
+          type
+        });
+        const resp = await fetch(`${API_BASE}/api/local-paper?${params.toString()}`);
+        if (resp.ok) {
+          const contentType = resp.headers.get("content-type") || "";
+          const blob = await resp.blob();
+          const blobUrl = setPaneBlob(type, blob);
+
+          if (contentType.includes("spreadsheet") || contentType.includes("excel") || contentType.includes("csv")) {
+            bodyEl.innerHTML = `<div class="pane-status"><strong>Spreadsheet Loaded</strong><br><br>Click below to download and open in Excel / LibreOffice.<br><br><a href="${blobUrl}" download="${subUpper}_${year}_${monLower}" class="attach-btn" style="margin-top:12px; display:inline-block;">Download File</a></div>`;
+          } else {
+            bodyEl.innerHTML = `<iframe src="${blobUrl}#toolbar=1&view=FitH" title="${type} PDF"></iframe>`;
+          }
+
+          dlTopBtn.href = blobUrl;
+          dlTopBtn.download = `${subUpper}_${year}_${monLower}`;
+          dlTopBtn.style.display = "inline-block";
+          return;
+        }
+      } catch (_) {}
+    }
+
+    // 3. Static GitHub Pages lookup via iai_papers.json
     try {
-      const resp = await fetch(localApiUrl);
-      if (!resp.ok) throw new Error("File not found.");
+      const indexData = await loadStaticPapersIndex();
+      const staticEntries = extractStaticEntries(indexData);
+      const staticUrl = findStaticPdfUrl(staticEntries, instUpper, subUpper, year, monLower, type);
+      if (!staticUrl) throw new Error("File not found in static index.");
 
-      const contentType = resp.headers.get("content-type") || "";
-      const blob = await resp.blob();
-      const blobUrl = setPaneBlob(type, blob);
-
-      if (contentType.includes("spreadsheet") || contentType.includes("excel") || contentType.includes("csv")) {
-        bodyEl.innerHTML = `<div class="pane-status"><strong>Spreadsheet Loaded</strong><br><br>Click below to download and open in Excel / LibreOffice.<br><br><a href="${blobUrl}" download="${subUpper}_${year}_${monLower}" class="attach-btn" style="margin-top:12px; display:inline-block;">Download File</a></div>`;
+      const isSpreadsheet = /\.(xlsx|xls|csv)$/i.test(staticUrl);
+      if (isSpreadsheet) {
+        bodyEl.innerHTML = `<div class="pane-status"><strong>Spreadsheet Loaded</strong><br><br>Click below to download and open in Excel / LibreOffice.<br><br><a href="${staticUrl}" download="${subUpper}_${year}_${monLower}" class="attach-btn" style="margin-top:12px; display:inline-block;">Download File</a></div>`;
       } else {
-        bodyEl.innerHTML = `<iframe src="${blobUrl}#toolbar=1&view=FitH" title="${type} PDF"></iframe>`;
+        bodyEl.innerHTML = `<iframe src="${staticUrl}#toolbar=1&view=FitH" title="${type} PDF"></iframe>`;
       }
 
-      dlTopBtn.href = blobUrl;
-      dlTopBtn.download = `${subUpper}_${year}_${monLower}`;
+      dlTopBtn.href = staticUrl;
+      dlTopBtn.download = `${subUpper}_${year}_${monLower}_${type}`;
       dlTopBtn.style.display = "inline-block";
     } catch (_) {
       bodyEl.innerHTML = `<div class="pane-status"><strong>File Not Found</strong><br><br>No matching file found for ${subUpper} (${month} ${year}) in <code>pdfs/${instUpper}/</code>.</div>`;
@@ -678,7 +858,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 async function resetAuthSession() {
-  if (authState.sessionToken) {
+  if (authState.sessionToken && API_BASE) {
     await fetch(`${API_BASE}/api/auth/logout`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -715,6 +895,12 @@ feedbackCloseBtn.addEventListener("click", () => {
 
 feedbackMsgForm.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (!API_BASE) {
+    feedbackStatus.style.color = "#ff9494";
+    feedbackStatus.textContent = "Feedback requires the local backend server.";
+    return;
+  }
+
   const sendBtn = document.getElementById("feedback-send-btn");
   sendBtn.disabled = true;
   sendBtn.textContent = "Sending...";
